@@ -3,9 +3,6 @@ const MODEL = (
   process.env.GEMINI_MODEL ||
   'gemini-3.5-flash-lite'
 ).trim();
-const SEARCH_FALLBACK_MODEL = (
-  process.env.GEMINI_SEARCH_MODEL || 'gemini-2.5-flash'
-).trim();
 const TIMEZONE = process.env.TIMEZONE || 'Europe/Moscow';
 const GEMINI_TIMEOUT_MS = 9000;
 const ACTION_TIMEOUT_MS = 4500;
@@ -319,81 +316,96 @@ module.exports = async (req, res) => {
 
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${apiKey}`;
 
-    // 1. Ветка живого веб-поиска Google Search (с авто-фоллбэком при лимите 429 на Free Tier)
+    // 1. Ветка живого веб-поиска Google Search
     if (wantsWebSearch(text)) {
       const searchSystemPrompt = [
         'Ты — Альфред, личный голосовой ИИ-ассистент Брюса Уэйна на базе Google Gemini в его iPhone.',
         'Стиль: острый ум, собранность, лёгкая сухая ирония дворецкого без заискивания и воды. Обращайся к пользователю «сэр» или «Брюс».',
         'Отвечай на русском языке кратко и по делу (1–3 предложения) для озвучки в наушники.',
-        'Не используй Markdown, списки, звёздочек, ссылки и эмодзи.',
+        'Не используй Markdown, списки, звёздочки, ссылки и эмодзи.',
         `Текущая дата и время: ${getCurrentDateTime()}.`,
       ].join(' ');
 
-      const searchPayload = JSON.stringify({
-        system_instruction: { parts: [{ text: searchSystemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text }] }],
-        tools: [{ google_search: {} }],
-        generationConfig: {
-          maxOutputTokens: 1024,
+      const searchRes = await fetchWithTimeout(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: searchSystemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text }] }],
+            tools: [{ google_search: {} }],
+            generationConfig: {
+              maxOutputTokens: 1024,
+            },
+          }),
         },
-      });
+        GEMINI_TIMEOUT_MS
+      );
 
-      const searchModels =
-        SEARCH_FALLBACK_MODEL && SEARCH_FALLBACK_MODEL !== MODEL
-          ? [MODEL, SEARCH_FALLBACK_MODEL]
-          : [MODEL];
+      if (searchRes.ok) {
+        const searchData = await searchRes.json();
+        const rawAnswer = extractModelText(searchData, ' ');
 
-      let searchRes = null;
-      let lastStatus = 500;
-
-      for (const candidateModel of searchModels) {
-        const searchUrl = `https://generativelanguage.googleapis.com/v1beta/models/${candidateModel}:generateContent?key=${apiKey}`;
-        const resCandidate = await fetchWithTimeout(
-          searchUrl,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: searchPayload,
-          },
-          GEMINI_TIMEOUT_MS
-        );
-
-        lastStatus = resCandidate.status;
-        if (resCandidate.ok) {
-          searchRes = resCandidate;
-          break;
-        }
-
-        const errText = await resCandidate.text().catch(() => '');
-        console.error(
-          'Gemini Search API error:',
-          resCandidate.status,
-          candidateModel,
-          errText
-        );
-
-        // Фоллбэк на следующую модель только при ошибках квоты/модели (429, 400, 404, 503)
-        if (![400, 404, 429, 503].includes(resCandidate.status)) {
-          break;
-        }
-      }
-
-      if (!searchRes) {
         return sendJson(res, {
-          speech: `Ошибка Gemini API при поиске, код ${lastStatus}, сэр. Проверьте логи Vercel.`,
+          speech:
+            cleanForVoice(rawAnswer) ||
+            'Не удалось получить актуальные данные по вашему запросу, сэр.',
           action: 'none',
           target: '',
           url: '',
         });
       }
 
-      const searchData = await searchRes.json();
-      const rawAnswer = extractModelText(searchData, ' ');
+      const errText = await searchRes.text().catch(() => '');
+      console.error(
+        'Gemini Search API error:',
+        searchRes.status,
+        MODEL,
+        errText
+      );
+
+      // Если на Free Tier исчерпана или недоступна квота именно на google_search (429),
+      // отвечаем через основную модель без инструмента поиска, честно предупреждая о лимите 429
+      if (searchRes.status === 429) {
+        const fallbackRes = await fetchWithTimeout(
+          endpoint,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              system_instruction: {
+                parts: [
+                  {
+                    text: `${searchSystemPrompt} Важно: квота живого поиска Google Search сейчас недоступна (код 429 на бесплатном тарифе ключа). Не выдумывай текущую погоду, курсы или новости — коротко упомяни лимит веб-поиска (код 429) и при возможности дай краткую справку из общих знаний.`,
+                  },
+                ],
+              },
+              contents: [{ role: 'user', parts: [{ text }] }],
+              generationConfig: {
+                maxOutputTokens: 1024,
+              },
+            }),
+          },
+          GEMINI_TIMEOUT_MS
+        );
+
+        if (fallbackRes.ok) {
+          const fallbackData = await fallbackRes.json();
+          const fallbackAnswer = extractModelText(fallbackData, ' ');
+          if (fallbackAnswer) {
+            return sendJson(res, {
+              speech: cleanForVoice(fallbackAnswer),
+              action: 'none',
+              target: '',
+              url: '',
+            });
+          }
+        }
+      }
 
       return sendJson(res, {
-        speech:
-          cleanForVoice(rawAnswer) ||
-          'Не удалось получить актуальные данные по вашему запросу, сэр.',
+        speech: `Ошибка Gemini API при поиске, код ${searchRes.status}, сэр. Проверьте логи Vercel.`,
         action: 'none',
         target: '',
         url: '',
